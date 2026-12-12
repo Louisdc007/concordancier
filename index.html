@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Concordancier</title>
+<meta name="claude:search" content="Un concordancier simple : on importe des textes (txt, Word, PDF), on cherche un mot ou une expression, et la page compte les occurrences par document et affiche les phrases. Filtre par type de texte.">
+<style>
+:root{--bg:#fff;--panel:#f2f4f8;--ink:#14182b;--mute:#5d6479;--line:#d9dde8;--acc:#2b3fd6;--hi:#c8f542;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#10121c;--panel:#191c2a;--ink:#eceef6;--mute:#9aa1b8;--line:#2c3044;--acc:#8e9cff;--hi:#b5e32f}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:820px;margin:auto;padding:20px 16px 60px}
+h1{margin:0;font-size:28px;letter-spacing:-.02em}h1 mark{padding:0 6px}h2{font-size:17px;margin:28px 0 8px}
+p{margin:6px 0;color:var(--mute)}mark{background:var(--hi);color:#14182b;border-radius:2px}
+button,input,select{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 12px}
+button{cursor:pointer}.main{background:var(--acc);border-color:var(--acc);color:var(--bg);font-weight:600}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.box{background:var(--panel);border-radius:12px;padding:14px;margin-top:14px}
+#q{flex:1;min-width:180px;font-size:18px}label.opt{font-size:14px;display:flex;gap:5px;align-items:center}
+.doc{display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)}
+.doc span{flex:1;min-width:0;overflow-wrap:anywhere}.doc input{width:130px;padding:4px 8px;font-size:14px}.doc button{padding:4px 9px}
+details{border-bottom:1px solid var(--line);padding:10px 0}summary{cursor:pointer}
+summary b{float:right;color:var(--acc);font-variant-numeric:tabular-nums}
+.bar{height:5px;background:var(--acc);border-radius:3px;margin-top:6px}
+li{margin:8px 0;font-family:Georgia,serif;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<h1><mark>Concordancier</mark></h1>
+<p>Importe tes textes, cherche un mot ou une expression. Tes fichiers restent dans ton navigateur.</p>
+
+<div class="box">
+  <div class="row">
+    <input type="file" id="files" multiple accept=".txt,.md,.docx,.pdf" hidden>
+    <button class="main" id="add">Ajouter des textes</button>
+    <input id="newType" list="types" placeholder="Type (roman, article…)">
+    <button id="demo">Essayer un exemple</button>
+  </div>
+  <datalist id="types"></datalist>
+  <p id="status" role="status"></p>
+  <details id="lib"><summary id="libTitle">Aucun texte</summary><div id="docs"></div></details>
+</div>
+
+<form class="box" id="form">
+  <div class="row"><input id="q" type="search" placeholder="mot ou expression" autocomplete="off"><button class="main">Chercher</button></div>
+  <p>Plusieurs recherches à la fois : sépare-les par des virgules.</p>
+  <div class="row">
+    <label class="opt"><input type="checkbox" id="whole" checked>Mot entier</label>
+    <label class="opt"><input type="checkbox" id="case">Respecter les majuscules</label>
+    <label class="opt"><input type="checkbox" id="acc">Respecter les accents</label>
+  </div>
+  <p>Types de textes :</p><div class="row" id="filters"></div>
+</form>
+
+<section id="out"></section>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.8.0/mammoth.browser.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+let docs=[],off=new Set(),db=null,report='';
+const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const typeOf=d=>d.type.trim()||'Sans type';
+
+// sauvegarde locale (facultative)
+function store(mode){return db.transaction('d',mode).objectStore('d')}
+function save(d){try{if(db&&!d.demo)store('readwrite').put(d)}catch(e){}}
+try{const r=indexedDB.open('concordancier',1);
+r.onupgradeneeded=()=>r.result.createObjectStore('d',{keyPath:'id'});
+r.onsuccess=()=>{db=r.result;const g=store('readonly').getAll();g.onsuccess=()=>{docs=g.result.concat(docs);render()}}}catch(e){}
+
+function sentences(text){
+  const out=[],seg=window.Intl&&Intl.Segmenter?new Intl.Segmenter('fr',{granularity:'sentence'}):null;
+  for(const para of text.normalize('NFC').replace(/\r/g,'').split(/\n\s*\n/)){
+    const p=para.replace(/-\n(?=\p{Ll})/gu,'').replace(/\s+/g,' ').trim();if(!p)continue;
+    const parts=seg?Array.from(seg.segment(p),x=>x.segment):p.split(/(?<=[.!?…])\s+/);
+    let buf='';
+    for(const s of parts){buf+=(buf&&!/\s$/.test(buf)?' ':'')+s;
+      if(/(^|\s)(M|MM|Dr|Pr|St|p|cf|ex)\.\s*$/.test(buf))continue;
+      out.push(buf.trim());buf=''}
+    if(buf)out.push(buf.trim());
+  }
+  return out;
+}
+async function read(f){
+  const ext=f.name.split('.').pop().toLowerCase();
+  if(ext==='docx')return (await mammoth.extractRawText({arrayBuffer:await f.arrayBuffer()})).value;
+  if(ext==='pdf'){
+    const pdf=await pdfjsLib.getDocument({data:await f.arrayBuffer()}).promise;let t='';
+    for(let i=1;i<=pdf.numPages;i++){const c=await(await pdf.getPage(i)).getTextContent();
+      t+=c.items.map(x=>x.str+(x.hasEOL?'\n':'')).join('')+'\n'}
+    return t;
+  }
+  const b=await f.arrayBuffer();
+  try{return new TextDecoder('utf-8',{fatal:true}).decode(b)}catch(e){return new TextDecoder('windows-1252').decode(b)}
+}
+$('add').onclick=()=>$('files').click();
+$('files').onchange=async e=>{
+  const failed=[];
+  for(const f of e.target.files){
+    $('status').textContent='Lecture de '+f.name+'…';
+    try{const s=sentences(await read(f));if(!s.length)throw 0;
+      const d={id:Date.now()+'-'+Math.random(),name:f.name,type:$('newType').value,s};docs.push(d);save(d)}
+    catch(err){failed.push(f.name)}
+  }
+  $('status').textContent=failed.length?'Impossible de lire : '+failed.join(', ')+' (un PDF scanné ne contient pas de texte).':'';
+  e.target.value='';render();
+};
+$('demo').onclick=()=>{
+  if(docs.some(d=>d.demo))return;
+  [['Exemple - conte','roman',"La mer était calme. Le pêcheur regardait la mer sans parler. Au loin, un bateau rentrait au port."],
+   ['Exemple - article','article',"La montée de la mer inquiète les villes côtières. Le port devra être surélevé. M. Martin dirige les travaux."]]
+  .forEach(([n,t,x])=>docs.push({id:n,name:n+' (inventé)',type:t,s:sentences(x),demo:true}));
+  $('q').value='la mer';render();search();
+};
+function render(){
+  $('libTitle').textContent=docs.length?docs.length+' texte(s) dans le corpus':'Aucun texte';
+  $('docs').innerHTML=docs.map((d,i)=>`<div class="doc"><span>${esc(d.name)}</span><input list="types" data-i="${i}" value="${esc(d.type)}" placeholder="Type" aria-label="Type"><button data-del="${i}" aria-label="Retirer">✕</button></div>`).join('');
+  const types=[...new Set(docs.map(typeOf))].sort();
+  $('types').innerHTML=types.filter(t=>t!=='Sans type').map(t=>`<option value="${esc(t)}">`).join('');
+  $('filters').innerHTML=types.map(t=>`<label class="opt"><input type="checkbox" value="${esc(t)}" ${off.has(t)?'':'checked'}>${esc(t)}</label>`).join('');
+}
+$('docs').onchange=e=>{const d=docs[e.target.dataset.i];if(d){d.type=e.target.value;save(d);render();search()}};
+$('docs').onclick=e=>{const i=e.target.dataset.del;if(i===undefined)return;const[d]=docs.splice(i,1);try{if(db)store('readwrite').delete(d.id)}catch(x){}render();search()};
+$('filters').onchange=e=>{e.target.checked?off.delete(e.target.value):off.add(e.target.value);search()};
+
+// texte simplifié + position d'origine de chaque caractère
+function fold(s,o){
+  let t='',map=[];
+  for(let i=0;i<s.length;i++){
+    let c=s[i].replace(/’/g,"'");
+    if(!o.acc)c=c.normalize('NFD').replace(/\p{M}/gu,'');
+    if(!o.cas)c=c.toLowerCase();
+    for(const u of c){for(let k=0;k<u.length;k++)map.push(i);t+=u}
+  }
+  map.push(s.length);return{t,map};
+}
+const letter=c=>!!c&&/[\p{L}\p{N}]/u.test(c);
+function find(s,needles,o){
+  const{t,map}=fold(s,o),hits=[];
+  needles.forEach((n,k)=>{for(let i=t.indexOf(n);i>-1;i=t.indexOf(n,i+n.length)){
+    const a=map[i],b=map[i+n.length-1]+1;
+    if(o.whole&&(letter(s[a-1])||letter(s[b])))continue;
+    hits.push({a,b,k})}});
+  return hits.sort((x,y)=>x.a-y.a);
+}
+function highlight(s,hits){
+  let h='',p=0;
+  for(const{a,b}of hits){if(a<p)continue;h+=esc(s.slice(p,a))+'<mark>'+esc(s.slice(a,b))+'</mark>';p=b}
+  return h+esc(s.slice(p));
+}
+function search(){
+  const o={whole:$('whole').checked,cas:$('case').checked,acc:$('acc').checked};
+  const terms=$('q').value.split(',').map(x=>x.trim().replace(/\s+/g,' ')).filter(Boolean);
+  const needles=terms.map(x=>fold(x.normalize('NFC'),o).t);
+  if(!terms.length){$('out').innerHTML='';return}
+  const list=docs.filter(d=>!off.has(typeOf(d)));
+  if(!list.length){$('out').innerHTML='<h2>Aucun texte à fouiller : ajoute des textes ou coche un type.</h2>';return}
+  const res=list.map(d=>{const per=terms.map(()=>0),found=[];
+    for(const s of d.s){const h=find(s,needles,o);if(h.length){h.forEach(x=>per[x.k]++);found.push([s,h])}}
+    return{d,per,found,n:per.reduce((a,b)=>a+b,0)}}).sort((a,b)=>b.n-a.n);
+  const total=res.reduce((a,r)=>a+r.n,0),max=res[0].n||1;
+  report=['Document','Type',...terms,'Total'].join('\t')+'\n'+res.map(r=>[r.d.name,typeOf(r.d),...r.per,r.n].join('\t')).join('\n');
+  $('out').innerHTML=`<h2>${total} occurrence(s) dans ${res.filter(r=>r.n).length} texte(s) sur ${list.length}</h2><button type="button" id="copy">Copier le tableau</button>`+
+    res.map((r,i)=>`<details data-i="${i}"><summary>${esc(r.d.name)} <b>${r.n}</b><br><small>${esc(typeOf(r.d))}${terms.length>1?' · '+terms.map((t,k)=>esc(t)+' : '+r.per[k]).join(', '):''}</small><div class="bar" style="width:${r.n/max*100}%"></div></summary><ul></ul></details>`).join('');
+  $('copy').onclick=e=>navigator.clipboard.writeText(report).then(()=>e.target.textContent='Copié, colle-le dans un tableur',()=>e.target.textContent='Copie refusée');
+  $('out').querySelectorAll('details').forEach(el=>{
+    const r=res[el.dataset.i];let shown=0;
+    const more=()=>{el.querySelector('ul').insertAdjacentHTML('beforeend',r.found.slice(shown,shown+=50).map(([s,h])=>'<li>'+highlight(s,h)+'</li>').join(''));
+      el.querySelector('.more')?.remove();
+      if(shown<r.found.length){const b=document.createElement('button');b.className='more';b.textContent='Voir plus';b.onclick=more;el.append(b)}};
+    el.ontoggle=()=>{if(el.open&&!shown)r.found.length?more():el.querySelector('ul').innerHTML='<li>Aucune occurrence.</li>'};
+  });
+}
+$('form').onsubmit=e=>{e.preventDefault();search()};
+render();
+</script>
+</body>
+</html>
